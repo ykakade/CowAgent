@@ -33,12 +33,15 @@ function loadSkillsView() {
     loadToolsSection();
     loadMcpSection();
     loadSkillsSection();
+    loadPluginsSection();
 }
 
+const SKILLS_TABS = ['skills', 'mcp', 'tools', 'plugins'];
+
 function switchSkillsTab(tab) {
-    if (!['skills', 'mcp', 'tools'].includes(tab)) tab = 'skills';
+    if (!SKILLS_TABS.includes(tab)) tab = 'skills';
     skillsTab = tab;
-    ['skills', 'mcp', 'tools'].forEach(name => {
+    SKILLS_TABS.forEach(name => {
         document.getElementById(`skills-tab-${name}`)?.classList.toggle('active', name === tab);
         document.getElementById(`skills-pane-${name}`)?.classList.toggle('hidden', name !== tab);
     });

@@ -69,6 +69,9 @@ from channel.web.api.pages import (  # noqa: F401
     AssetsHandler, ChatHandler, HealthHandler, InstanceWorkerHandler, RootHandler,
 )
 from channel.web.api.phone import PHONE_URLS, PhoneAnswerHandler, PhonePollHandler  # noqa: F401
+from channel.web.api.plugins import (  # noqa: F401
+    PluginActionHandler, PluginConfigHandler, PluginHandler, PluginSourceHandler, PluginsHandler,
+)
 from channel.web.api.computer import COMPUTER_URLS, ComputerActivityHandler, ComputerStopHandler  # noqa: F401
 from channel.web.api.scheduler import (  # noqa: F401
     SchedulerCalendarHandler, SchedulerCreateHandler, SchedulerDeleteHandler, SchedulerHandler,
@@ -190,6 +193,11 @@ URLS = (
     *COMPUTER_URLS,
     '/api/mcp/servers', 'McpServersHandler',
     '/api/mcp/servers/test', 'McpServerTestHandler',
+    '/api/plugins', 'PluginsHandler',
+    '/api/plugins/([a-z0-9][a-z0-9_-]*)', 'PluginHandler',
+    '/api/plugins/([a-z0-9][a-z0-9_-]*)/(enable|disable|reload)', 'PluginActionHandler',
+    '/api/plugins/([a-z0-9][a-z0-9_-]*)/config', 'PluginConfigHandler',
+    '/api/plugins/([a-z0-9][a-z0-9_-]*)/source', 'PluginSourceHandler',
     '/api/skills', 'SkillsHandler',
     '/api/skills/content', 'SkillContentHandler',
     '/api/skills/files', 'SkillFilesHandler',

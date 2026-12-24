@@ -26,7 +26,7 @@ import types
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from common.log import logger
 from common import runtime_identity
@@ -40,6 +40,7 @@ from agent.plugin.context import (
     Scope,
 )
 from agent.plugin.manifest import ID_RE, KNOWN_PERMISSIONS, Manifest, ManifestError, load_manifest
+from agent.plugin.settings import coerce_values
 
 HOOK_TIMEOUT = 2.0
 COMMAND_TIMEOUT = 30.0
@@ -62,6 +63,15 @@ class HookEvent:
         return f"HookEvent({self.name})"
 
 
+class PermissionsNotApproved(PluginError):
+    """The manifest asks for permissions the owner has not been shown."""
+
+    def __init__(self, plugin_id: str, missing: Iterable[str]):
+        self.missing = sorted(missing)
+        super().__init__(f"plugin '{plugin_id}' asks for permissions that were not approved: "
+                         + ", ".join(self.missing))
+
+
 @dataclass
 class PluginRecord:
     manifest: Manifest
@@ -70,6 +80,19 @@ class PluginRecord:
     enabled: bool = False
     error: str = ""
     failures: int = 0
+    # What the manifest declared when the running code was enabled. The one on
+    # disk may have changed since.
+    granted: Tuple[str, ...] = ()
+
+    @property
+    def new_permissions(self) -> List[str]:
+        """Permissions the manifest gained since the plugin was enabled."""
+        return [p for p in self.manifest.permissions if p not in self.granted] if self.enabled else []
+
+    @property
+    def entry(self) -> str:
+        """The entry module, relative to the plugin directory."""
+        return self.manifest.entry or ("__init__.py" if (self.dir / "__init__.py").is_file() else "main.py")
 
 
 def _state_file() -> Path:
@@ -181,6 +204,7 @@ class PluginHost:
                 old = self.records.get(plugin_id)
                 if old is not None:
                     rec.enabled, rec.error, rec.failures = old.enabled, old.error, old.failures
+                    rec.granted = old.granted
             for plugin_id in [p for p in self.records if p not in found]:
                 if plugin_id in self._scopes:
                     self._revoke(plugin_id)
@@ -218,7 +242,7 @@ class PluginHost:
             sys.modules[_MODULE_PREFIX] = root
 
         init_file = rec.dir / "__init__.py"
-        entry = rec.manifest.entry or ("__init__.py" if init_file.is_file() else "main.py")
+        entry = rec.entry
         entry_file = (rec.dir / entry).resolve()
         if not entry_file.is_file() or rec.dir.resolve() not in entry_file.parents:
             raise PluginError(f"entry file not found: {entry}")
@@ -253,12 +277,26 @@ class PluginHost:
 
     def _config_for(self, rec: PluginRecord) -> Dict[str, Any]:
         config = rec.manifest.config_defaults()
-        saved = self._saved(rec.manifest.id).get("config")
-        if isinstance(saved, dict):
-            config.update(saved)
+        config.update(self.saved_config(rec.manifest.id))
         return config
 
-    def enable(self, plugin_id: str, persist: bool = True) -> Tuple[bool, str]:
+    @staticmethod
+    def _require_approval(rec: PluginRecord, approved: Optional[Iterable[str]]):
+        """Refuse permissions outside ``approved``; None skips the check."""
+        if approved is None:
+            return
+        missing = set(rec.manifest.permissions) - set(approved)
+        if missing:
+            raise PermissionsNotApproved(rec.manifest.id, missing)
+
+    def enable(self, plugin_id: str, persist: bool = True,
+               approved: Optional[Iterable[str]] = None) -> Tuple[bool, str]:
+        """Load the plugin and commit what it registers.
+
+        ``approved`` is the permissions the owner was shown. When given, a
+        manifest asking for more raises :class:`PermissionsNotApproved` before
+        any plugin code runs.
+        """
         with self._lock:
             rec = self.records.get(plugin_id)
             if rec is None:
@@ -266,6 +304,7 @@ class PluginHost:
                 rec = self.records.get(plugin_id)
             if rec is None:
                 return False, f"plugin '{plugin_id}' not found"
+            self._require_approval(rec, approved)
             if plugin_id in self._scopes:
                 self._revoke(plugin_id)
 
@@ -288,6 +327,7 @@ class PluginHost:
 
             self._scopes[plugin_id] = ctx.scope
             rec.enabled, rec.error, rec.failures = True, "", 0
+            rec.granted = tuple(rec.manifest.permissions)
             self._rebuild()
         if persist:
             self._write_state(lambda p: p.setdefault(plugin_id, {}).update(enabled=True))
@@ -313,9 +353,57 @@ class PluginHost:
         logger.info(f"[Plugin] disabled {plugin_id}" + (f": {reason}" if reason else ""))
         return True, ""
 
-    def reload(self, plugin_id: str) -> Tuple[bool, str]:
+    def reload(self, plugin_id: str, approved: Optional[Iterable[str]] = None) -> Tuple[bool, str]:
+        """Load the plugin again from disk.
+
+        With ``approved``, permissions it already runs with count as approved.
+        """
         self.discover()
-        return self.enable(plugin_id, persist=False)
+        with self._lock:
+            return self._restart(plugin_id, approved)
+
+    def _restart(self, plugin_id: str, approved: Optional[Iterable[str]]) -> Tuple[bool, str]:
+        rec = self.records.get(plugin_id)
+        if approved is not None and rec is not None and rec.enabled:
+            approved = {*approved, *rec.granted}
+        return self.enable(plugin_id, persist=False, approved=approved)
+
+    def configure(self, plugin_id: str, values: Dict[str, Any], reset: Iterable[str] = (),
+                  approved: Optional[Iterable[str]] = None) -> Tuple[bool, str]:
+        """Save config overrides, and restart the plugin if it is on.
+
+        Keys not named keep their value; ``reset`` returns keys to the
+        manifest's default. A plugin reads its config in ``apply``, so a
+        running one only sees the change by being loaded again.
+        """
+        with self._lock:
+            rec = self.records.get(plugin_id)
+            if rec is None:
+                return False, f"plugin '{plugin_id}' not found"
+            values = coerce_values(rec.manifest, values)
+            if rec.enabled and approved is not None:
+                # Before saving: a refused restart must not leave half a change.
+                self._require_approval(rec, {*approved, *rec.granted})
+
+            def _apply(plugins: dict):
+                entry = plugins.get(plugin_id)
+                entry = plugins[plugin_id] = entry if isinstance(entry, dict) else {}
+                config = entry.get("config")
+                config = dict(config) if isinstance(config, dict) else {}
+                for key in reset:
+                    config.pop(key, None)
+                config.update(values)
+                entry["config"] = config
+
+            self._write_state(_apply)
+            if not rec.enabled:
+                return True, ""
+            return self._restart(plugin_id, approved)
+
+    def saved_config(self, plugin_id: str) -> Dict[str, Any]:
+        """The overrides the owner saved, without the manifest's defaults."""
+        config = self._saved(plugin_id).get("config")
+        return config if isinstance(config, dict) else {}
 
     def _revoke(self, plugin_id: str):
         scope = self._scopes.pop(plugin_id, None)
@@ -598,7 +686,15 @@ class PluginHost:
                 "builtin": rec.builtin,
                 "enabled": rec.enabled,
                 "error": rec.error,
+                "author": rec.manifest.author,
                 "permissions": list(rec.manifest.permissions),
+                "new_permissions": rec.new_permissions,
+                "hooks": [{
+                    "event": h.event,
+                    "modify": h.modify,
+                    "channel": h.channel or "",
+                    "handler": getattr(h.fn, "__qualname__", "") or type(h.fn).__name__,
+                } for h in scope.hooks],
                 "provides": {
                     "tools": sorted(scope.tools),
                     "commands": sorted(scope.commands),
