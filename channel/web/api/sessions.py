@@ -10,7 +10,7 @@ the only thing that reads stored steps back: a live turn streams them as
 they happen.
 """
 
-from typing import Dict, List, Optional
+from typing import Dict, Iterable, List, Optional
 import json
 import re
 
@@ -32,7 +32,7 @@ from channel.web.core._common import (
     _roster_from_members,
 )
 from channel.web.core.channel import WebChannel
-from channel.web.core.providers import PROVIDER_MODELS, provider_model_names
+from channel.web.core.providers import PROVIDER_MODELS, is_real_key, provider_model_names
 from common import const
 from common.log import logger
 from config import conf
@@ -583,6 +583,45 @@ class SessionDetailHandler:
             return json.dumps({"status": "error", "message": str(e)})
 
 
+def _text_models(entries: List[dict]) -> List[str]:
+    """Names of the catalog entries that can hold a conversation."""
+    return [e["name"] for e in entries if "text" in (e.get("capabilities") or [])]
+
+
+def _fallback_models(local_config: dict, provider_id: str) -> List[str]:
+    """Models the enabled fallback chain routes to ``provider_id``, in order."""
+    fallback = local_config.get("chat_fallback")
+    if not isinstance(fallback, dict) or not fallback.get("enabled"):
+        return []
+    chain = fallback.get("chain")
+    if not isinstance(chain, list):
+        return []
+    return [
+        str(link.get("model") or "").strip() for link in chain
+        if isinstance(link, dict) and str(link.get("provider") or "").strip() == provider_id
+    ]
+
+
+def _custom_model_group(provider_id: str, label: dict, entries: List[dict],
+                        models: List[str], active_model: str,
+                        fallback_models: Iterable[str] = ()) -> Optional[dict]:
+    """One custom provider's switcher group, or None with no model to select.
+
+    ``active_model`` is the global model when this provider serves it, else "".
+    It goes first unless ``models`` already has it; the fallbacks go last.
+    """
+    if active_model and active_model not in models:
+        models = [active_model, *models]
+    models = list(dict.fromkeys(name for name in (*models, *fallback_models) if name))
+    if not models:
+        return None
+    group = {"id": provider_id, "label": label, "models": models}
+    labels = {e["name"]: e["alias"] for e in entries if e.get("alias") and e["name"] in models}
+    if labels:
+        group["labels"] = labels
+    return group
+
+
 def _session_model_catalog() -> List[dict]:
     """Providers a session may switch to, newest-first within each provider.
 
@@ -652,35 +691,33 @@ def _session_model_catalog() -> List[dict]:
                 or bool(str(cp.get("api_key") or "").strip())
             if not configured and not is_active:
                 continue
-            entries = catalog_map.get(pid)
+            entries = catalog_map.get(pid) or []
             if entries:
-                models = [e["name"] for e in entries if "text" in (e.get("capabilities") or [])]
+                models = _text_models(entries)
             else:
-                models = []
-                cp_model = str(cp.get("model") or "").strip()
-                if cp_model:
-                    models.append(cp_model)
-            if is_active and active_model and active_model not in models:
-                models.insert(0, active_model)
-            if not models:
-                # Nothing concrete to select yet (no default model and not the
-                # active provider) — skip rather than render an empty group.
-                continue
+                models = [str(cp.get("model") or "").strip()]
             name = cp.get("name") or cid
-            group = {
-                "id": pid,
-                "label": {"zh": name, "en": name},
-                "models": models,
-            }
-            labels = {
-                e["name"]: e["alias"] for e in (entries or [])
-                if e.get("alias") and e["name"] in models
-            }
-            if labels:
-                group["labels"] = labels
-            catalog.append(group)
+            group = _custom_model_group(
+                pid, {"zh": name, "en": name}, entries, models,
+                active_model if is_active else "")
+            if group:
+                catalog.append(group)
     except Exception as e:
         logger.debug(f"[WebChannel] custom providers unavailable: {e}")
+
+    # The flat custom_api_key / custom_api_base provider. As above, an api_base
+    # alone is enough. It has no default model field, so its list is the user's
+    # catalog plus the models the config routes to it.
+    configured = bool(str(local_config.get("custom_api_base") or "").strip()) \
+        or is_real_key(str(local_config.get("custom_api_key") or "").strip())
+    if configured or active_provider == const.CUSTOM:
+        entries = catalog_map.get(const.CUSTOM) or []
+        group = _custom_model_group(
+            const.CUSTOM, PROVIDER_MODELS[const.CUSTOM]["label"], entries, _text_models(entries),
+            active_model if active_provider == const.CUSTOM else "",
+            _fallback_models(local_config, const.CUSTOM))
+        if group:
+            catalog.append(group)
 
     return catalog
 
